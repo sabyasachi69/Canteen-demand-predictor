@@ -1,0 +1,171 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Canteen Demand Predictor</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    body { font-family: Inter, Arial, sans-serif; background: linear-gradient(180deg,#eef2ff, #f4f6fb); margin:0; padding:20px; }
+    header { text-align:center; margin-bottom:18px; }
+    h1 { margin:6px 0; color:#1f2937; }
+    .container { display:grid; grid-template-columns: 1fr 420px; gap:18px; align-items:start; max-width:1100px; margin:0 auto; }
+    .card { background:white; border-radius:12px; padding:16px; box-shadow: 0 6px 18px rgba(15,23,42,0.06); }
+    .small { font-size:0.9rem; color:#374151; margin-top:6px; }
+    .charts { display:flex; flex-direction:column; gap:12px; }
+    table { width:100%; border-collapse: collapse; margin-top:8px; }
+    th, td { padding:8px 10px; border-bottom:1px solid #eef2ff; text-align:left; }
+    th { font-weight:600; color:#111827; }
+    .item-row { display:flex; gap:10px; align-items:center; }
+    .item-img { width:48px; height:48px; border-radius:8px; object-fit:cover; box-shadow: 0 3px 8px rgba(2,6,23,0.06); }
+    .meter { display:flex; gap:8px; align-items:center; }
+    .badge { background:#eef2ff; color:#1e3a8a; padding:6px 10px; border-radius:999px; font-weight:600; }
+    .right-col { position:sticky; top:20px; }
+    .title-row { display:flex; justify-content:space-between; align-items:center; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>🍽️ Canteen Demand Predictor</h1>
+  <div class="small">CSV → ETL → Predictions · Spike-day forecasting · Visual insights</div>
+</header>
+
+<div class="container">
+  <div>
+    <div class="card charts">
+      <div class="title-row">
+        <h3>Daily Totals (spike days highlighted)</h3>
+        <div class="badge" id="metaBadge">Loading...</div>
+      </div>
+      <canvas id="dailyChart" height="120"></canvas>
+      <div class="small">Spike detection uses mean + std deviation (simple heuristic).</div>
+    </div>
+
+    <div class="card charts" style="margin-top:12px;">
+      <h3>Demand Composition (percentage)</h3>
+      <canvas id="pieChart" height="140"></canvas>
+      <div class="small">Shows what percent each item contributes to total sales.</div>
+    </div>
+
+    <div class="card" style="margin-top:12px;">
+      <h3>Predicted Demand (normal / spike day)</h3>
+      <table id="predictTable">
+        <thead><tr><th>Item</th><th>Predicted</th><th>On Spike Day</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+  <aside class="right-col">
+    <div class="card">
+      <h3>Top Products</h3>
+      <div id="topList"></div>
+    </div>
+
+    <div class="card" style="margin-top:12px;">
+      <h3>Low Demand Products</h3>
+      <div id="lowList"></div>
+    </div>
+
+    <div class="card" style="margin-top:12px;">
+      <h3>Spike Days</h3>
+      <div id="spikeDays"></div>
+      <div class="small" style="margin-top:8px;">Spike multiplier will be used to scale predicted demand on those days.</div>
+    </div>
+  </aside>
+</div>
+
+<script>
+async function loadAll() {
+  const res = await fetch("/api/data");
+  const data = await res.json();
+
+  // Meta
+  const meta = data.meta;
+  document.getElementById("metaBadge").innerText = "Mean: " + meta.mean_total + " | Threshold: " + meta.threshold_for_spike;
+
+  // Daily Chart
+  const daily = data.daily;
+  const labels = daily.map(d => d.date);
+  const totals = daily.map(d => d.total_quantity);
+  const spikes = daily.map(d => d.is_spike ? 1 : 0);
+
+  const ctx = document.getElementById("dailyChart").getContext("2d");
+  window.dailyChart = new Chart(ctx, {
+    type: 'bar',
+    data: {
+      labels,
+      datasets: [{
+        label: 'Daily Total',
+        data: totals,
+        backgroundColor: function(context) {
+          const i = context.dataIndex;
+          return spikes[i] ? 'rgba(255,99,132,0.9)' : 'rgba(54,162,235,0.8)';
+        }
+      }]
+    },
+    options: {
+      plugins: { legend: { display: false } },
+      scales: { y: { beginAtZero: true } }
+    }
+  });
+
+  // Pie chart for composition
+  const totalsByItem = data.totals;
+  const pieCtx = document.getElementById("pieChart").getContext("2d");
+  const pieLabels = totalsByItem.map(x => x.item);
+  const pieValues = totalsByItem.map(x => x.pct_of_total);
+  window.pieChart = new Chart(pieCtx, {
+    type: 'pie',
+    data: {
+      labels: pieLabels,
+      datasets: [{
+        data: pieValues
+      }]
+    },
+    options: { plugins: { tooltip: { callbacks: { label: function(ctx) { return ctx.label + ': ' + ctx.formattedValue + '%'; } } } } }
+  });
+
+  // Predicted table
+  const tbody = document.querySelector("#predictTable tbody");
+  data.averages.forEach(row => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${row.item}</td><td>${row.predicted_tomorrow}</td><td>${row.predicted_tomorrow_spike}</td>`;
+    tbody.appendChild(tr);
+  });
+
+  // Top and low lists (with images if present)
+  function buildList(containerId, items) {
+    const el = document.getElementById(containerId);
+    el.innerHTML = "";
+    items.forEach(it => {
+      const div = document.createElement("div");
+      div.style.marginBottom = "10px";
+      div.innerHTML = `
+        <div class="item-row">
+          <img class="item-img" src="/static/images/${it.item.toLowerCase()}.jpg" onerror="this.src='/static/images/placeholder.jpg'"/>
+          <div>
+            <div style="font-weight:700">${it.item}</div>
+            <div class="small">${it.total_quantity} sold • ${it.pct_of_total}%</div>
+          </div>
+        </div>`;
+      el.appendChild(div);
+    });
+  }
+
+  buildList("topList", data.totals.slice(0,5));
+  buildList("lowList", data.low_demand.slice(0,5).map(x => ({...x, pct_of_total: (x.total_quantity / data.meta.grand_total * 100).toFixed(2)})));
+
+  // Spike days list
+  const spikesEl = document.getElementById("spikeDays");
+  spikesEl.innerHTML = "";
+  data.daily.filter(d=>d.is_spike).forEach(d=>{
+    const p = document.createElement("div");
+    p.innerHTML = `<div style="font-weight:600">${d.date}</div><div class="small">${d.total_quantity} total orders</div>`;
+    spikesEl.appendChild(p);
+  });
+}
+
+loadAll();
+</script>
+</body>
+</html>
